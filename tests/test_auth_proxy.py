@@ -1921,3 +1921,52 @@ def auth_proxy_env(tmp_path, monkeypatch):
     monkeypatch.setattr(bubble.auth_proxy, "AUTH_PROXY_LOG", tmp_path / "auth-proxy.log")
     monkeypatch.setattr(bubble.auth_proxy, "AUTH_PROXY_TOKENS", tmp_path / "auth-tokens.json")
     return tmp_path
+
+
+class TestRepositoryIdPaths:
+    """GitHub's Link headers name the repository by numeric id (`/repositories/{id}/...`), so a
+    client that follows them (`gh api --paginate`) reaches the proxy with a path the owner/name
+    allowlist cannot match: page 2 of any long comment list was a 403 "Path not recognized"
+    (seen 2026-09-20 on a PR with 114 review comments). The scoped repository's id is accepted
+    and rewritten to the owner/name form; any other id is refused."""
+
+    def test_rewrite_scoped_id(self):
+        from bubble.auth_proxy import rewrite_repository_id_path as rw
+
+        assert rw("/repositories/1256881326/pulls/7473/comments", "1256881326", "o", "r") == (
+            "/repos/o/r/pulls/7473/comments"
+        )
+        assert rw("/repositories/1256881326", "1256881326", "o", "r") == "/repos/o/r"
+
+    def test_rewrite_refuses_other_ids_and_shapes(self):
+        from bubble.auth_proxy import rewrite_repository_id_path as rw
+
+        assert rw("/repositories/999/pulls/1/comments", "1256881326", "o", "r") is None
+        assert rw("/repositories/1256881326/pulls", None, "o", "r") is None
+        assert rw("/repositories/abc/pulls", "abc", "o", "r") is None
+        assert rw("/repos/o/r/pulls", "1256881326", "o", "r") is None
+
+    def _handler(self, path):
+        handler = TestAuthProxyHandler()._make_handler(
+            "GET",
+            path,
+            headers={"X-Bubble-Token": "valid-token"},
+            token_info={"container": "c1", "owner": "owner", "repo": "repo", "rest_api": True},
+        )
+        handler._get_repo_database_id = lambda owner, repo, container: "1256881326"
+        handler._forwarded = []
+        handler._forward_to_github = lambda method, url, *a, **kw: handler._forwarded.append(url)
+        return handler
+
+    def test_scoped_repository_id_is_forwarded_by_name(self):
+        handler = self._handler("/repositories/1256881326/pulls/7473/comments?per_page=100&page=2")
+        handler._proxy_request("GET")
+        assert handler._forwarded == [
+            "https://api.github.com/repos/owner/repo/pulls/7473/comments?per_page=100&page=2"
+        ]
+
+    def test_foreign_repository_id_is_refused(self):
+        handler = self._handler("/repositories/999/pulls/1/comments")
+        handler._proxy_request("GET")
+        assert handler._responses == [403]
+        assert handler._forwarded == []
