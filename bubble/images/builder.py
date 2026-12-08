@@ -97,7 +97,10 @@ def _get_bridge_cidr(runtime: ContainerRuntime) -> str | None:
     try:
         from ..incus_bridge import bridge_interface
 
-        cidr = runtime.network_get(bridge_interface(), "ipv4.address").strip()
+        # Read the profile on the runtime's own remote (bubble-colima: on macOS), not on
+        # the CLI's default remote, so that the bridge it names is one network_get can see.
+        bridge = bridge_interface(runtime.qualify("default"))
+        cidr = runtime.network_get(bridge, "ipv4.address").strip()
         if "/" in cidr:
             return cidr
     except (subprocess.TimeoutExpired, FileNotFoundError, RuntimeError):

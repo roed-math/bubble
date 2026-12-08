@@ -6,6 +6,7 @@ helpers that support it: bridge discovery, token IP-binding, and the
 network allowlist's bridge ACCEPT rule.
 """
 
+import subprocess
 from unittest.mock import patch
 
 import pytest
@@ -166,6 +167,32 @@ def test_bridge_gateway_uses_the_detected_bridge(monkeypatch):
         ]
         assert bridge_gateway_ipv4() == "10.212.132.1"
         assert mock_run.call_args_list[1][0][0][-1] == "incusbr-1007"
+
+
+def test_builder_reads_the_profile_on_the_runtimes_remote(monkeypatch):
+    """On macOS the runtime talks to `bubble-colima:`, while the CLI's default remote may be
+    another server whose default profile names another bridge. The builder must read the profile
+    on the runtime's remote, or it asks Colima for a network Colima does not have."""
+    from bubble.images.builder import _get_bridge_cidr
+    from bubble.runtime.incus import IncusRuntime
+
+    monkeypatch.delenv("BUBBLE_INCUS_BRIDGE", raising=False)
+    answers = {
+        ("profile", "device", "get", "default", "eth0", "network"): "br-work\n",
+        ("profile", "device", "get", "bubble-colima:default", "eth0", "network"): "incusbr0\n",
+        ("network", "get", "br-work", "ipv4.address"): "10.20.30.1/24\n",
+        ("network", "get", "bubble-colima:incusbr0", "ipv4.address"): "192.168.5.1/24\n",
+    }
+
+    def fake_incus(cmd, **kwargs):
+        stdout = answers.get(tuple(cmd[1:]))
+        if stdout is None:
+            return subprocess.CompletedProcess(cmd, 1, "", "Error: Network not found")
+        return subprocess.CompletedProcess(cmd, 0, stdout, "")
+
+    with patch("bubble.incus_bridge.subprocess.run", side_effect=fake_incus):
+        assert _get_bridge_cidr(IncusRuntime(remote="bubble-colima")) == "192.168.5.1/24"
+        assert _get_bridge_cidr(IncusRuntime()) == "10.20.30.1/24"
 
 
 # ---------------------------------------------------------------------------

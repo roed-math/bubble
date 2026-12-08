@@ -32,7 +32,7 @@ BRIDGE_INTERFACE = "incusbr0"
 _INTERFACE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,14}")
 
 
-def bridge_interface() -> str:
+def bridge_interface(profile: str = "default") -> str:
     """The bridge this user's containers attach to, which the auth proxy and the artifact cache
     must listen on: the network of the default profile's ``eth0`` in the current Incus project.
 
@@ -42,13 +42,17 @@ def bridge_interface() -> str:
     ``incusbr-<uid>``. A listener bound to ``incusbr0`` is unreachable from there, since it is
     restricted to that interface (``SO_BINDTODEVICE``). ``BUBBLE_INCUS_BRIDGE`` overrides the
     lookup; ``incusbr0`` is the answer whenever the profile cannot be read.
+
+    A caller that talks to Incus through a runtime passes ``runtime.qualify("default")``, so that
+    the profile is read on the same remote, and so in the same project, as the runtime's own
+    queries (``bubble-colima:`` on macOS, rather than the CLI's default remote).
     """
     override = os.environ.get("BUBBLE_INCUS_BRIDGE", "").strip()
     if override:
         return override
     try:
         result = subprocess.run(
-            ["incus", "profile", "device", "get", "default", "eth0", "network"],
+            ["incus", "profile", "device", "get", profile, "eth0", "network"],
             capture_output=True,
             text=True,
             timeout=10,
