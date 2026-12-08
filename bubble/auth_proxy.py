@@ -967,7 +967,20 @@ class AuthProxyHandler(BaseHTTPRequestHandler):
         # headers hand a paginating client. Only the scoped repository's id is accepted;
         # the path is rewritten to the owner/name form and validated like any other.
         if _REPOSITORY_ID_PATH_RE.match(path):
-            repo_id = self._get_repo_database_id(owner, repo, container)
+            repo_id, lookup_error = self._get_repo_database_id(owner, repo, container)
+            if lookup_error:
+                # No verdict on the requested id: answer with the retryable status (429/502),
+                # never the 403 a foreign id gets.
+                status, message = lookup_error
+                self._send_error(status, message)
+                logger.info(
+                    "BLOCKED %s %s container=%s reason=repository_id_lookup status=%d",
+                    method,
+                    path,
+                    container,
+                    status,
+                )
+                return
             rewritten = rewrite_repository_id_path(path, repo_id, owner, repo)
             if rewritten is None:
                 self._send_error(403, "Path not recognized")
@@ -1226,17 +1239,23 @@ class AuthProxyHandler(BaseHTTPRequestHandler):
             logger.info("PREFLIGHT repo_node_id failed for %s/%s", owner, repo)
             return None
 
-    def _get_repo_database_id(self, owner: str, repo: str, container: str) -> str | None:
+    def _get_repo_database_id(
+        self, owner: str, repo: str, container: str
+    ) -> tuple[str | None, tuple[int, str] | None]:
         """The scoped repository's numeric REST id (the `/repositories/{id}/` form in GitHub's
-        Link headers). Cached for the daemon's lifetime; the one uncached lookup is charged to
-        the originating container's rate window, like the node-id preflight."""
+        Link headers), as `(id, None)`. Cached for the daemon's lifetime; the one uncached lookup
+        is charged to the originating container's rate window, like the node-id preflight.
+
+        When no id was obtained, `(None, (status, message))` with a retryable status: 429 when
+        the lookup would exceed the container's rate window, 502 when the GitHub query failed or
+        returned no id. Neither outcome is cached."""
         key = (owner.lower(), repo.lower())
         if scope := getattr(self, "_credential_scope", ""):
             key = (scope, *key)
         with self._repo_node_id_lock:
             cached = self._repo_database_id_cache.get(key)
             if cached is not None:
-                return cached
+                return cached, None
         if not self.rate_limiter.check(container):
             logger.info(
                 "PREFLIGHT rate-limited container=%s repo_database_id_lookup=%s/%s",
@@ -1244,7 +1263,7 @@ class AuthProxyHandler(BaseHTTPRequestHandler):
                 owner,
                 repo,
             )
-            return None
+            return None, (429, "Rate limited")
         from .graphql_validator import REPO_DATABASE_ID_QUERY
 
         try:
@@ -1252,14 +1271,14 @@ class AuthProxyHandler(BaseHTTPRequestHandler):
                 REPO_DATABASE_ID_QUERY, {"owner": owner, "name": repo}
             )
             database_id = (data.get("data", {}).get("repository") or {}).get("databaseId")
-            if database_id is not None:
-                with self._repo_node_id_lock:
-                    self._repo_database_id_cache[key] = str(database_id)
-                return str(database_id)
-            return None
         except Exception:
+            database_id = None
+        if database_id is None:
             logger.info("PREFLIGHT repo_database_id failed for %s/%s", owner, repo)
-            return None
+            return None, (502, "Upstream error: repository id lookup failed")
+        with self._repo_node_id_lock:
+            self._repo_database_id_cache[key] = str(database_id)
+        return str(database_id), None
 
     def _preflight_key(self, node_id: str):
         scope = getattr(self, "_credential_scope", "")

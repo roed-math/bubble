@@ -6,6 +6,7 @@ import time
 from collections import deque
 from io import BytesIO
 from unittest.mock import MagicMock
+from urllib.error import URLError
 
 import pytest
 
@@ -1928,7 +1929,8 @@ class TestRepositoryIdPaths:
     client that follows them (`gh api --paginate`) reaches the proxy with a path the owner/name
     allowlist cannot match: page 2 of any long comment list was a 403 "Path not recognized"
     (seen 2026-09-20 on a PR with 114 review comments). The scoped repository's id is accepted
-    and rewritten to the owner/name form; any other id is refused."""
+    and rewritten to the owner/name form; any other id is refused. A lookup of the scoped id
+    that fails (rate window full, GitHub error) is a retryable 429/502, not that refusal."""
 
     def test_rewrite_scoped_id(self):
         from bubble.auth_proxy import rewrite_repository_id_path as rw
@@ -1946,14 +1948,21 @@ class TestRepositoryIdPaths:
         assert rw("/repositories/abc/pulls", "abc", "o", "r") is None
         assert rw("/repos/o/r/pulls", "1256881326", "o", "r") is None
 
-    def _handler(self, path):
+    def _handler(self, path, graphql=None):
+        """A handler for `path` that records what it would forward. Without `graphql` the id
+        lookup is stubbed to resolve the scoped id; with it the lookup is the real one and only
+        GitHub's answer to the GraphQL query is stubbed."""
         handler = TestAuthProxyHandler()._make_handler(
             "GET",
             path,
             headers={"X-Bubble-Token": "valid-token"},
             token_info={"container": "c1", "owner": "owner", "repo": "repo", "rest_api": True},
         )
-        handler._get_repo_database_id = lambda owner, repo, container: "1256881326"
+        if graphql is None:
+            handler._get_repo_database_id = lambda owner, repo, container: ("1256881326", None)
+        else:
+            handler._repo_database_id_cache = {}
+            handler._github_graphql_query = graphql
         handler._forwarded = []
         handler._forward_to_github = lambda method, url, *a, **kw: handler._forwarded.append(url)
         return handler
@@ -1970,3 +1979,71 @@ class TestRepositoryIdPaths:
         handler._proxy_request("GET")
         assert handler._responses == [403]
         assert handler._forwarded == []
+
+    @staticmethod
+    def _github(*answers):
+        """Stub for `_github_graphql_query`: replays `answers` in order (raising exceptions)."""
+        calls = []
+
+        def query(query, variables):
+            calls.append(variables)
+            answer = answers[len(calls) - 1]
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        query.calls = calls
+        return query
+
+    _RESOLVED = {"data": {"repository": {"databaseId": 1256881326}}}
+
+    def test_real_lookup_resolves_once_and_forwards(self):
+        github = self._github(self._RESOLVED)
+        handler = self._handler("/repositories/1256881326/issues/5/comments?page=2", github)
+        handler._proxy_request("GET")
+        handler._proxy_request("GET")
+        url = "https://api.github.com/repos/owner/repo/issues/5/comments?page=2"
+        assert handler._forwarded == [url, url]
+        # One lookup, cached, charged once: two entry checks plus the lookup.
+        assert github.calls == [{"owner": "owner", "name": "repo"}]
+        assert len(handler.rate_limiter._requests["c1"]) == 3
+
+    def test_real_lookup_refuses_a_different_id(self):
+        handler = self._handler("/repositories/999/pulls/1/comments", self._github(self._RESOLVED))
+        handler._proxy_request("GET")
+        assert handler._responses == [403]
+        assert handler._forwarded == []
+
+    def test_rate_limited_lookup_is_429_not_403(self):
+        from bubble.auth_proxy import RATE_LIMIT_PER_MINUTE
+
+        github = self._github(self._RESOLVED)
+        handler = self._handler("/repositories/1256881326/pulls/1/comments?page=2", github)
+        # The request's own entry check takes the window's last slot; the lookup finds it full.
+        for _ in range(RATE_LIMIT_PER_MINUTE - 1):
+            assert handler.rate_limiter.check("c1")
+        handler._proxy_request("GET")
+        assert handler._responses == [429]
+        assert handler._forwarded == [] and github.calls == []
+        assert handler._repo_database_id_cache == {}
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            URLError("timed out"),
+            {"data": None, "errors": [{"message": "Something went wrong"}]},
+        ],
+        ids=["network-error", "graphql-error"],
+    )
+    def test_failed_lookup_is_502_and_retried(self, failure):
+        github = self._github(failure, self._RESOLVED)
+        handler = self._handler("/repositories/1256881326/pulls/1/comments?page=2", github)
+        handler._proxy_request("GET")
+        assert handler._responses == [502]
+        assert handler._forwarded == []
+        # Not cached: the client's retry looks the id up again and goes through.
+        handler._proxy_request("GET")
+        assert handler._forwarded == [
+            "https://api.github.com/repos/owner/repo/pulls/1/comments?page=2"
+        ]
+        assert len(github.calls) == 2

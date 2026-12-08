@@ -192,8 +192,8 @@ def test_repository_id_cache_does_not_reuse_another_accounts_lookup(monkeypatch)
     alice.rate_limiter = bob.rate_limiter = SimpleNamespace(check=lambda _: True)
     alice._github_graphql_query = lambda *a: {"data": {"repository": {"databaseId": 1}}}
     bob._github_graphql_query = lambda *a: {"data": {"repository": None}}
-    assert alice._get_repo_database_id("owner", "private", "c") == "1"
-    assert bob._get_repo_database_id("owner", "private", "c") is None
+    assert alice._get_repo_database_id("owner", "private", "c") == ("1", None)
+    assert bob._get_repo_database_id("owner", "private", "c")[0] is None
 
 
 def test_missing_selected_credential_never_falls_back_to_default():
