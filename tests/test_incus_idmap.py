@@ -1,8 +1,9 @@
 """Native Incus: map the operator's uid/gid onto the container's `user` (ids read from the stopped
-container's /etc/passwd, not assumed), only when /etc/subuid and /etc/subgid allow it; print a
-hint and start unmapped otherwise; start unmapped when Incus refuses; never on a configured
-remote or a non-local default remote; keep a profile's raw.idmap; and mount plainly (no shift)
-once a mapping is in force, which is read per container, not remembered per runtime.
+container's /etc/passwd, not assumed; both ids, identity included, once either differs), only when
+/etc/subuid and /etc/subgid allow it; print a hint and start unmapped otherwise; start unmapped
+when Incus refuses; never on a configured remote or a non-local default remote; keep a profile's
+raw.idmap; and mount plainly (no shift) once a mapping is in force, which is read per container
+from its effective map and checked against the operator and `user`, not remembered per runtime.
 
 Live reference (Incus 7.4, kernel 7.1.5, dir pool on ext4, host uid 1005, container `user`
 1001): under `raw.idmap uid 1005 1001`, a PLAIN mount of a 1005-owned 0600 file is `user`'s inside
@@ -107,6 +108,17 @@ def _disk_adds(rt):
     return [c for c in rt.calls if c[:3] == ["config", "device", "add"]]
 
 
+def _owner_inside(idmap, kind, host_id):
+    """Whose a host id is inside the container under a plain (unshifted) mount: the container id
+    raw.idmap maps it to, else nobody. An unprivileged container's own ids sit in root's
+    subordinate range (container 1001 is host 1001001), so host 1001 is not container 1001."""
+    for ln in idmap.splitlines():
+        k, h, c = ln.split()[:3]
+        if k in (kind, "both") and int(h) == host_id:
+            return int(c)
+    return 65534
+
+
 # ---- mapping policy
 
 
@@ -119,17 +131,31 @@ def test_maps_onto_the_real_container_user_when_allowed(monkeypatch, tmp_path, c
     assert "bubble:" not in capsys.readouterr().out
 
 
-def test_only_the_differing_id_is_mapped(monkeypatch, tmp_path):
-    _subid(
-        monkeypatch, tmp_path, True, False, uid=1005, gid=1001
-    )  # gid matches; subgid would refuse
+@pytest.mark.parametrize(("uid", "gid"), [(1001, 1005), (1005, 1001), (1005, 1005)])
+def test_plain_mount_gives_user_the_operators_uid_and_gid(monkeypatch, tmp_path, uid, gid):
+    """A mapped container's disks are mounted plainly, so the map must carry both ids, an identity
+    line included: with uids both 1001 and only the gids differing, a map without `uid 1001 1001`
+    leaves the operator's 0600 credential file owned by nobody inside, unreadable to `user`."""
+    _subid(monkeypatch, tmp_path, True, True, uid=uid, gid=gid)
     rt = FakeRuntime()
     rt.launch("c", "img")
-    assert _idmap_set(rt) == ["uid 1005 1001"]  # no gid line, and the subgid refusal is irrelevant
-    _subid(monkeypatch, tmp_path, False, True, uid=1001, gid=1005)
+    (idmap,) = _idmap_set(rt)
+    assert idmap == f"uid {uid} 1001\ngid {gid} 1001"
+    assert _owner_inside(idmap, "uid", uid) == 1001 and _owner_inside(idmap, "gid", gid) == 1001
+    rt.add_disk("c", "d", "/host/x", "/opt/x")
+    assert _disk_adds(rt)[-1][-1] == "path=/opt/x"
+
+
+def test_identity_half_needs_its_subid_line_too(monkeypatch, tmp_path, capsys):
+    _subid(monkeypatch, tmp_path, False, True, uid=1001, gid=1005)  # subuid lacks root:1001
     rt = FakeRuntime()
     rt.launch("c", "img")
-    assert _idmap_set(rt) == ["gid 1005 1001"]
+    assert _idmap_set(rt) == []  # no half map that a plain mount would then trust
+    out = capsys.readouterr().out
+    assert "echo 'root:1001:1' | sudo tee -a /etc/subuid" in out
+    assert "echo 'root:1005:1' | sudo tee -a /etc/subgid" in out
+    rt.add_disk("c", "d", "/host/x", "/opt/x")
+    assert _disk_adds(rt)[-1][-1] == "shift=true"  # unmapped: host uid 1001 shows as `user`
 
 
 def test_no_mapping_when_operator_is_the_container_user(monkeypatch, tmp_path):
@@ -295,15 +321,42 @@ def test_mapped_container_mounts_plainly_ro_and_rw(monkeypatch, tmp_path):
     ]
 
 
-def test_mapping_is_read_per_container_not_remembered_per_runtime(monkeypatch, tmp_path):
-    """A container this runtime did not launch (a refresh after restart) is asked, not assumed."""
-    rt = FakeRuntime(instance_idmap="uid 1005 1001")
+def test_fresh_runtime_mounts_plainly_on_a_profile_mapped_container(monkeypatch, tmp_path):
+    """A container this runtime did not launch (a refresh after restart) is asked, not assumed,
+    and what counts is its EFFECTIVE map: when a profile supplies the whole map, launch sets
+    nothing on the instance, so the instance's own raw.idmap is empty."""
+    _subid(monkeypatch, tmp_path, True, True)
+    rt = FakeRuntime(existing_idmap="both 1005 1001", instance_idmap="")
     rt.add_disk("old", "d", "/host/x", "/opt/x")
-    assert ["config", "get", "old", "raw.idmap"] in rt.calls
+    assert ["config", "get", "-e", "old", "raw.idmap"] in rt.calls
     assert _disk_adds(rt)[-1][-1] == "path=/opt/x"
-    rt2 = FakeRuntime(instance_idmap="")
-    rt2.add_disk("other", "d", "/host/x", "/opt/x")
-    assert _disk_adds(rt2)[-1][-1] == "shift=true"
+
+
+@pytest.mark.parametrize(
+    "effective",
+    [
+        "",
+        "both 4000 4000",  # set, but about other ids
+        "gid 1005 1001",  # half of what a plain mount needs
+        "uid 1005 1005\ngid 1005 1005",  # incus-user's profile: the operator mapped elsewhere
+    ],
+)
+def test_fresh_runtime_shifts_unless_the_effective_map_covers_the_operator(
+    monkeypatch, tmp_path, effective
+):
+    _subid(monkeypatch, tmp_path, True, True)
+    rt = FakeRuntime(existing_idmap=effective, instance_idmap=effective)
+    rt.add_disk("other", "d", "/host/x", "/opt/x")
+    assert _disk_adds(rt)[-1][-1] == "shift=true"
+
+
+def test_idmap_covers():
+    covers = I.IncusRuntime._idmap_covers
+    want = "uid 1005 1001\ngid 1005 1001"
+    assert covers(want, want) and covers("both 1005 1001", want)
+    assert covers(" uid 1005 1001 \n\nboth 9 9\ngid 1005 1001\n", want)  # spacing, other lines
+    assert not covers("uid 1005 1001", want) and not covers("both 1005 1005", want)
+    assert not covers("", want) and not covers(want, "")  # nothing wanted is not "mapped"
 
 
 def test_two_containers_keep_separate_mapping_state(monkeypatch, tmp_path):

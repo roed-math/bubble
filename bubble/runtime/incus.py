@@ -156,23 +156,31 @@ class IncusRuntime(ContainerRuntime):
             return False
 
     # Per container: whether the operator's ids are mapped onto its `user` (set by launch(), read
-    # back from the instance config for containers this runtime did not launch). add_disk mounts
-    # a mapped container's disks plainly: a shifted mount presents host ids unchanged and would undo
-    # the map (measured on Incus 7.4 / kernel 7.1: under `uid 1005 1001` a plain mount of a
-    # 1005-owned 0600 file reads and writes as `user`; the same directory shifted is 1005 inside
-    # and denied). Not one flag for the whole runtime: several containers, and other runtime
-    # instances (a refresh after restart), must each see the mapping actually in force.
+    # back from the instance's effective config for containers this runtime did not launch).
+    # add_disk mounts a mapped container's disks plainly: a shifted mount presents host ids
+    # unchanged and would undo the map (measured on Incus 7.4 / kernel 7.1: under `uid 1005 1001`
+    # a plain mount of a 1005-owned 0600 file reads and writes as `user`; the same directory
+    # shifted is 1005 inside and denied). Not one flag for the whole runtime: several containers,
+    # and other runtime instances (a refresh after restart), must each see the mapping in force.
     _mapped: dict[str, bool]
     _daemon_local: bool | None = None
 
     def _mapping_in_force(self, name: str) -> bool:
-        """Is `raw.idmap` set on this instance (by us or by anyone)? Cached per name."""
+        """Does the instance's effective raw.idmap (its own or a profile's) map the operator's uid
+        and gid onto its `user`? Checked against those ids, not just for a non-empty value: a
+        profile can supply the whole map with nothing set on the instance, and an unrelated map
+        maps nobody bubble cares about. Cached per name."""
         cache = self.__dict__.setdefault("_mapped", {})
         if name not in cache:
-            try:
-                cache[name] = bool(self._run(["config", "get", self._q(name), "raw.idmap"]).strip())
-            except IncusError:
-                cache[name] = False
+            ids = self._container_user_ids(name)
+            wanted = self._wanted_idmap(*ids) if ids is not None else ""
+            effective = ""
+            if wanted:
+                try:
+                    effective = self._run(["config", "get", "-e", self._q(name), "raw.idmap"])
+                except IncusError:
+                    pass
+            cache[name] = bool(wanted) and self._idmap_covers(effective, wanted)
         return cache[name]
 
     def _is_local_daemon(self) -> bool:
@@ -231,6 +239,31 @@ class IncusRuntime(ContainerRuntime):
                     return None
         return None
 
+    @staticmethod
+    def _wanted_idmap(container_uid: int, container_gid: int) -> str:
+        """The raw.idmap lines that put the operator on the container's `user`, or "" when the
+        operator's uid and gid both equal `user`'s (a shifted mount then shows their files as
+        `user`'s with no map at all). Once either differs, both are mapped, an identity line
+        included: in an unprivileged container an id that is not in the map belongs to nobody, so
+        under a plain mount a file owned by host uid 1001 is not container uid 1001's unless
+        `uid 1001 1001` is in the map."""
+        uid, gid = os.getuid(), os.getgid()
+        if (uid, gid) == (container_uid, container_gid):
+            return ""
+        return f"uid {uid} {container_uid}\ngid {gid} {container_gid}"
+
+    @staticmethod
+    def _idmap_covers(effective: str, lines: str) -> bool:
+        """Whether a raw.idmap maps every host id in `lines` onto the same container id."""
+        have = {}
+        for ln in (effective or "").splitlines():
+            parts = ln.split()
+            if len(parts) >= 3:
+                for k in ("uid", "gid") if parts[0] == "both" else (parts[0],):
+                    have.setdefault((k, parts[1]), parts[2])
+        want = [ln.split() for ln in lines.splitlines() if len(ln.split()) >= 3]
+        return bool(want) and all(have.get((k, h)) == c for k, h, c, *_ in want)
+
     def _idmap_for(self, container_uid: int, container_gid: int) -> tuple[str, str]:
         """(raw.idmap lines, hint). Empty value when no mapping is wanted or allowed.
 
@@ -240,19 +273,17 @@ class IncusRuntime(ContainerRuntime):
         the operator onto the VM's user, which is what makes those mounts just work on macOS.
         raw.idmap is the same mapping on the host, but Incus honours it only for ids listed for
         root in /etc/subuid and /etc/subgid, so check first and tell the operator the lines to
-        add when they are missing. The uid and the gid are handled separately: only the id that
-        differs is mapped, and only its subordinate file has to allow it (an operator whose primary
-        group already matches the container user's must not be refused over an unneeded gid map)."""
+        add when they are missing. A mapped container's disks are mounted plainly, so the map
+        must cover both the uid and the gid (see _wanted_idmap), and both files must allow them."""
         if not self._is_local_daemon():
             return "", ""
-        uid, gid = os.getuid(), os.getgid()
-        wanted = []
-        if uid != container_uid:
-            wanted.append(("uid", uid, container_uid, "/etc/subuid"))
-        if gid != container_gid:
-            wanted.append(("gid", gid, container_gid, "/etc/subgid"))
-        if not wanted:
+        lines = self._wanted_idmap(container_uid, container_gid)
+        if not lines:
             return "", ""
+        wanted = [
+            ("uid", os.getuid(), container_uid, "/etc/subuid"),
+            ("gid", os.getgid(), container_gid, "/etc/subgid"),
+        ]
         adds = " && ".join(
             f"echo 'root:{host}:1' | sudo tee -a {path}" for _, host, _, path in wanted
         )
@@ -264,7 +295,7 @@ class IncusRuntime(ContainerRuntime):
         )
         if any(self._subid_allows(path, host) is False for _, host, _, path in wanted):
             return "", hint
-        return "\n".join(f"{k} {host} {ctr}" for k, host, ctr, _ in wanted), hint
+        return lines, hint
 
     @staticmethod
     def _merge_idmap(existing: str, lines: str) -> str:
@@ -345,10 +376,10 @@ class IncusRuntime(ContainerRuntime):
                     existing = self._run(["config", "get", "-e", self._q(name), "raw.idmap"])
                 except IncusError:
                     existing = ""
-                merged = self._merge_idmap(existing, idmap)
-                if merged.strip() == (existing or "").strip():
+                if self._idmap_covers(existing, idmap):
                     mapped[name] = True  # a profile or the operator already maps these ids
                 else:
+                    merged = self._merge_idmap(existing, idmap)
                     try:
                         self._run(["config", "set", self._q(name), f"raw.idmap={merged}"])
                         mapped[name] = True
