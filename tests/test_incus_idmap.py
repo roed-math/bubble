@@ -206,6 +206,40 @@ def test_unrelated_config_error_propagates_and_nothing_is_deleted(monkeypatch, t
     assert not any(c[0] == "delete" for c in rt.calls)
 
 
+class FailFirstEffectiveRead(FakeRuntime):
+    """The first `config get -e` fails; later ones read the profile's map."""
+
+    def _run(self, args, check=True, capture=True):
+        if args[:3] == ["config", "get", "-e"] and not any(c[:3] == args[:3] for c in self.calls):
+            self.calls.append(list(args))
+            raise I.IncusError(1, ["incus", *args], "", "Error: Failed to fetch instance")
+        return super()._run(args, check, capture)
+
+
+def test_failed_effective_read_at_launch_writes_no_override(monkeypatch, tmp_path):
+    """Taken as empty, a failed read would have the instance override hold only our two lines and
+    drop the profile's `both 4000 4000`."""
+    _subid(monkeypatch, tmp_path, True, True)
+    rt = FailFirstEffectiveRead(existing_idmap="both 4000 4000")
+    with pytest.raises(I.IncusError, match="Failed to fetch"):
+        rt.launch("c", "img")
+    assert _idmap_set(rt) == [] and not any(c[0] == "start" for c in rt.calls)
+    rt.launch("c", "img")  # the retry reads the profile and extends it
+    assert _idmap_set(rt) == ["both 4000 4000\nuid 1005 1001\ngid 1005 1001"]
+
+
+def test_failed_effective_read_on_a_fresh_runtime_installs_no_disk(monkeypatch, tmp_path):
+    """Cached as unmapped, a failed read would shift every later mount of a profile-mapped
+    container and undo its map."""
+    _subid(monkeypatch, tmp_path, True, True)
+    rt = FailFirstEffectiveRead(existing_idmap="both 1005 1001")
+    with pytest.raises(I.IncusError, match="Failed to fetch"):
+        rt.add_disk("old", "d", "/host/x", "/opt/x")
+    assert _disk_adds(rt) == []
+    rt.add_disk("old", "d", "/host/x", "/opt/x")  # the retry reads the profile's map
+    assert _disk_adds(rt)[-1][-1] == "path=/opt/x"
+
+
 # ---- existing configuration
 
 

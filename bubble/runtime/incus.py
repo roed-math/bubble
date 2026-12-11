@@ -169,17 +169,15 @@ class IncusRuntime(ContainerRuntime):
         """Does the instance's effective raw.idmap (its own or a profile's) map the operator's uid
         and gid onto its `user`? Checked against those ids, not just for a non-empty value: a
         profile can supply the whole map with nothing set on the instance, and an unrelated map
-        maps nobody bubble cares about. Cached per name."""
+        maps nobody bubble cares about. Cached per name; a failed read of the map propagates and
+        caches nothing, since taking it as unmapped would shift a mapped container's mounts."""
         cache = self.__dict__.setdefault("_mapped", {})
         if name not in cache:
             ids = self._container_user_ids(name)
             wanted = self._wanted_idmap(*ids) if ids is not None else ""
             effective = ""
             if wanted:
-                try:
-                    effective = self._run(["config", "get", "-e", self._q(name), "raw.idmap"])
-                except IncusError:
-                    pass
+                effective = self._run(["config", "get", "-e", self._q(name), "raw.idmap"])
             cache[name] = bool(wanted) and self._idmap_covers(effective, wanted)
         return cache[name]
 
@@ -372,10 +370,9 @@ class IncusRuntime(ContainerRuntime):
         if ids is not None:
             idmap, hint = self._idmap_for(*ids)
             if idmap:
-                try:
-                    existing = self._run(["config", "get", "-e", self._q(name), "raw.idmap"])
-                except IncusError:
-                    existing = ""
+                # A failed read propagates: taken as "" it would have the write below replace a
+                # profile's map with only our lines. An unset key reads as "" without an error.
+                existing = self._run(["config", "get", "-e", self._q(name), "raw.idmap"])
                 if self._idmap_covers(existing, idmap):
                     mapped[name] = True  # a profile or the operator already maps these ids
                 else:
